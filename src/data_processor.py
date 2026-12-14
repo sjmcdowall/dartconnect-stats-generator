@@ -42,6 +42,71 @@ def load_gender_overrides(path=None) -> Dict[str, str]:
     return out
 
 
+QUALIFICATION_OVERRIDES_PATH = (
+    Path(__file__).resolve().parent.parent / "config" / "qualification_overrides.yaml"
+)
+
+
+def _season_number(value) -> Optional[str]:
+    """'76th' / 76 / 'season76' -> '76' (digits only); None if no digits."""
+    import re
+
+    if value is None:
+        return None
+    m = re.search(r"\d+", str(value))
+    return m.group(0) if m else None
+
+
+def load_qualification_overrides(path=None, season=None) -> Dict[str, str]:
+    """Load manual qualification overrides as {player_key: 'QUALIFIED'|'INELIGIBLE'}.
+
+    Same key scheme as load_gender_overrides / DataProcessor._player_key_series:
+    lower-cased email, or "name:<Player Name>|team:<Team>" for by_team_name.
+    Missing file -> {}. Invalid values raise ValueError.
+
+    Season-scoped: the file must declare "season: <N>". When "season" (the
+    current season from config.yaml season.number) is given and differs, the
+    overrides are NOT applied (returns {}), so they cannot leak into the next
+    season. A file with entries but no "season:" raises ValueError.
+    """
+    import yaml
+
+    path = Path(path) if path else QUALIFICATION_OVERRIDES_PATH
+    if not path.exists():
+        return {}
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    out = {}
+    for email, v in (data.get("by_email") or {}).items():
+        out[str(email).strip().lower()] = str(v).strip().upper()
+    for tn, v in (data.get("by_team_name") or {}).items():
+        team, _, name = str(tn).partition("|")
+        if not name:
+            raise ValueError(
+                f"qualification override key '{tn}' must be 'Team|Player Name'"
+            )
+        out["name:" + name.strip() + "|team:" + team.strip()] = str(v).strip().upper()
+    bad = {k: v for k, v in out.items() if v not in ("QUALIFIED", "INELIGIBLE")}
+    if bad:
+        raise ValueError(
+            f"qualification overrides must be QUALIFIED or INELIGIBLE: {bad}"
+        )
+    if out:
+        file_season = _season_number(data.get("season"))
+        if file_season is None:
+            raise ValueError(
+                f"{path} has overrides but no 'season:' key (season-scoped; add e.g. 'season: 76')"
+            )
+        cur = _season_number(season)
+        if cur is not None and cur != file_season:
+            logging.getLogger(__name__).warning(
+                f"Qualification overrides in {path} are for season {file_season}, "
+                f"current season is {cur} - NOT applied"
+            )
+            return {}
+    return out
+
+
 ROSTER_FILENAME = "players_roster.csv"
 
 
@@ -1506,6 +1571,50 @@ class DataProcessor:
 
         return team_stats
 
+    def _qualification_override_map(self) -> Dict[str, str]:
+        if getattr(self, "_qualification_overrides", None) is None:
+            self._qualification_overrides = load_qualification_overrides(
+                season=self.config.get("season.number")
+            )
+        return self._qualification_overrides
+
+    def _apply_qualification_override(
+        self, stats: Dict[str, Any], player_df, player_name: str
+    ) -> Dict[str, Any]:
+        """Force eligibility for players listed in config/qualification_overrides.yaml.
+
+        QUALIFIED also sets "qualify" (Games To Qualify) to 0. Records
+        "eligibility_computed" (value before the override) when applied.
+        """
+        overrides = self._qualification_override_map()
+        if not overrides or player_df is None or len(player_df) == 0:
+            return stats
+
+        keys = set()
+        if "player_key" in player_df.columns:
+            keys.update(str(k) for k in player_df["player_key"].dropna().unique())
+        if "Team" in player_df.columns:
+            for team in player_df["Team"].dropna().unique():
+                keys.add(
+                    "name:" + str(player_name).strip() + "|team:" + str(team).strip()
+                )
+        hit = sorted(k for k in keys if k in overrides)
+        if not hit:
+            return stats
+        key = hit[0]
+        want = overrides[key]
+        before = stats.get("eligibility")
+        stats["eligibility_computed"] = before
+        stats["eligibility"] = want
+        if want == "QUALIFIED":
+            stats["qualify"] = 0
+        team = str(player_df["Team"].iloc[0]) if "Team" in player_df.columns else "?"
+        self.logger.info(
+            f"Qualification override: {player_name} ({team}) <{key}> "
+            f"{before} -> {want} (config/qualification_overrides.yaml)"
+        )
+        return stats
+
     def _calculate_player_stats(
         self,
         team_df,
@@ -1517,7 +1626,11 @@ class DataProcessor:
         player_df = team_df[team_df["player_name"] == player_name]
 
         if len(player_df) == 0:
-            return self._empty_player_stats(player_name, games_to_qualify_threshold)
+            return self._apply_qualification_override(
+                self._empty_player_stats(player_name, games_to_qualify_threshold),
+                player_df,
+                player_name,
+            )
 
         # Calculate basic stats
         legs_played = len(player_df)
@@ -1551,7 +1664,8 @@ class DataProcessor:
         else:
             rating = "0.0000"
 
-        return {
+        return self._apply_qualification_override(
+            {
             "name": player_name,
             "legs": legs_played,
             "games": games_played,
@@ -1571,7 +1685,10 @@ class DataProcessor:
             "qps": qps,
             "qp_pct": qp_pct,
             "rating": rating,
-        }
+            },
+            player_df,
+            player_name,
+        )
 
     def _estimate_games_played(self, player_df):
         """Calculate actual games played by counting unique Set# combinations."""

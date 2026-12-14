@@ -55,6 +55,8 @@ from src.data_processor import (  # noqa: E402
     PLACEHOLDER_NAMES,
     ROSTER_FILENAME,
     load_gender_overrides,
+    load_qualification_overrides,
+    QUALIFICATION_OVERRIDES_PATH,
     load_players_roster,
     roster_gender_for,
 )
@@ -263,6 +265,91 @@ def gender_checks(csv_path, pub_df, pdf_path, roster_path=None):
     return errors, warnings, notes
 
 
+
+def qualification_override_checks(cur, results_path=None):
+    """(h) manual qualification overrides (config/qualification_overrides.yaml).
+
+    Returns (errors, warnings, notes).
+    - warns for each override that applies (player, computed -> forced)
+    - warns (not applied) when the file's season differs from config season
+    - hard-fails when an override key matches no player in the export
+    - hard-fails when processed_results.json team_statistics does not show the
+      forced eligibility for an overridden player
+    """
+    import yaml
+
+    errors, warnings, notes = [], [], []
+    path = QUALIFICATION_OVERRIDES_PATH
+    if not path.exists():
+        notes.append("Qualification overrides: none (no config/qualification_overrides.yaml)")
+        return errors, warnings, notes
+    cfg = Config()
+    season = cfg.get("season.number")
+    try:
+        raw = yaml.safe_load(open(path)) or {}
+        overrides = load_qualification_overrides(season=season)
+    except Exception as e:
+        errors.append(f"(h) could not load {path.name}: {e}")
+        return errors, warnings, notes
+    declared = {str(k).strip().lower(): str(v).strip().upper() for k, v in (raw.get("by_email") or {}).items()}
+    for tn, v in (raw.get("by_team_name") or {}).items():
+        team, _, name = str(tn).partition("|")
+        declared["name:" + name.strip() + "|team:" + team.strip()] = str(v).strip().upper()
+    if not declared:
+        notes.append("Qualification overrides: none listed")
+        return errors, warnings, notes
+    if not overrides:
+        warnings.append(
+            f"    qualification overrides in {path.name} are for season {raw.get('season')}, "
+            f"current season is {season} - NOT applied (clear or update the file for the new season)"
+        )
+        return errors, warnings, notes
+
+    df = cur["raw_data"]
+    key_info = {}
+    for _, row in df[["player_key", "player_name", "Team"]].drop_duplicates().iterrows():
+        key_info[str(row["player_key"])] = (str(row["player_name"]), str(row["Team"]))
+        key_info["name:" + str(row["player_name"]).strip() + "|team:" + str(row["Team"]).strip()] = (
+            str(row["player_name"]), str(row["Team"]))
+
+    pub = {}
+    if results_path and Path(results_path).exists():
+        res = json.load(open(results_path))
+        for div, teams in (res.get("team_statistics") or {}).items():
+            for t in teams:
+                for pl in t["players"]:
+                    pub[(t["name"], pl["name"])] = pl
+
+    fresh = {}
+    for div, teams in (cur.get("team_statistics") or {}).items():
+        for t in teams:
+            for pl in t["players"]:
+                fresh[(t["name"], pl["name"])] = pl
+
+    for key, want in sorted(overrides.items()):
+        if key not in key_info:
+            errors.append(f"(h) qualification override <{key}> -> {want} matches no player in the export")
+            continue
+        name, team = key_info[key]
+        f = fresh.get((team, name), {})
+        computed = f.get("eligibility_computed", f.get("eligibility"))
+        warnings.append(
+            f"    qualification override applied: {name} ({team}) <{key}> computed {computed} -> {want}"
+            f" (games {f.get('games')}, games to qualify now {f.get('qualify')})"
+        )
+        if pub:
+            pp = pub.get((team, name))
+            if pp is None:
+                errors.append(f"(h) overridden player {name} ({team}) missing from published team_statistics")
+            elif pp.get("eligibility") != want or (want == "QUALIFIED" and pp.get("qualify") != 0):
+                errors.append(
+                    f"(h) published results for {name} ({team}) show {pp.get('eligibility')} / "
+                    f"games to qualify {pp.get('qualify')}, expected {want}"
+                    + (" / 0" if want == "QUALIFIED" else "")
+                )
+    notes.append(f"Qualification overrides (season {raw.get('season')}): {len(overrides)} listed")
+    return errors, warnings, notes
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", help="by-leg export CSV or data directory")
@@ -396,6 +483,12 @@ def main():
     warnings.extend(g_warn)
     notes.extend(g_notes)
 
+    # (h) qualification overrides
+    q_err, q_warn, q_notes = qualification_override_checks(cur, args.results)
+    errors.extend(q_err)
+    warnings.extend(q_warn)
+    notes.extend(q_notes)
+
     print("=" * 72)
     for n in notes:
         print(n)
@@ -411,7 +504,7 @@ def main():
             print(e)
         print("=" * 72)
         return 1
-    print("✅ SANITY CHECK PASSED (a-g clean)")
+    print("✅ SANITY CHECK PASSED (a-h clean)")
     print("=" * 72)
     return 0
 

@@ -1,0 +1,35 @@
+# Manual tournament-qualification overrides (end-of-season board decisions).
+#
+# SEASON-SCOPED: "season" below must match config.yaml season.number (76th).
+# The overrides are applied on EVERY weekly run of that season (no week
+# restriction). If config.yaml is moved to another season (e.g. 77), these
+# overrides are ignored automatically. Still, clear the entries (or update
+# "season") when the next season starts.
+season: 76
+#
+# Applied in src/data_processor.py::_apply_qualification_override, after the
+# normal rule (games played >= division games-to-qualify, see
+# _games_to_qualify_for_division). A listed player is forced to the given
+# eligibility; QUALIFIED also sets "Games To Qualify" to 0. Games/legs played
+# are NOT changed.
+#
+# Keys (same scheme as config/gender_overrides.yaml):
+#   by_email:     lower-cased DartConnect email -> QUALIFIED or INELIGIBLE
+#   by_team_name: "Team|Player Name" -> QUALIFIED or INELIGIBLE
+#                 (Player Name as shown in reports, e.g. "Jane Doe")
+#
+# scripts/sanity_check.py prints each applied override as a warning and
+# hard-fails if a key matches no player in the export.
+
+by_email:
+  # Darren Forss (One More Shot, Salem): 20 of 22 games; One More Shot had a
+  # forfeited match whose 4 games are not recorded in DartConnect.
+  # Reason: forfeit games not recorded in DartConnect (board)
+  deforss@gmail.com: QUALIFIED
+
+  # Cissy Mealin (Just the Tips, Winston): 20 of 24 games; board approved
+  # qualifying her so the team has a qualified woman.
+  # Reason: board-approved, extenuating circumstances
+  camealin@gmail.com: QUALIFIED
+
+by_team_name: {}
