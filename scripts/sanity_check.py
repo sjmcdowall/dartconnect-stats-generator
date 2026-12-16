@@ -56,6 +56,7 @@ from src.data_processor import (  # noqa: E402
     ROSTER_FILENAME,
     load_gender_overrides,
     load_qualification_overrides,
+    load_games_credits,
     QUALIFICATION_OVERRIDES_PATH,
     load_players_roster,
     roster_gender_for,
@@ -350,6 +351,98 @@ def qualification_override_checks(cur, results_path=None):
     notes.append(f"Qualification overrides (season {raw.get('season')}): {len(overrides)} listed")
     return errors, warnings, notes
 
+
+def games_credit_checks(cur, results_path=None):
+    """(i) forfeit games credits (games_credits in config/qualification_overrides.yaml).
+
+    Returns (errors, warnings, notes).
+    - warns for each credit that applies (player, recorded games + credit = games)
+    - warns (not applied) when the file's season differs from config season
+    - hard-fails when a credit key matches no player in the export
+    - hard-fails when team_statistics games != recorded games + credit
+    """
+    import yaml
+
+    errors, warnings, notes = [], [], []
+    path = QUALIFICATION_OVERRIDES_PATH
+    if not path.exists():
+        notes.append("Games credits: none (no config/qualification_overrides.yaml)")
+        return errors, warnings, notes
+    cfg = Config()
+    season = cfg.get("season.number")
+    try:
+        raw = yaml.safe_load(open(path)) or {}
+        credits = load_games_credits(season=season)
+    except Exception as e:
+        errors.append(f"(i) could not load games credits from {path.name}: {e}")
+        return errors, warnings, notes
+    section = raw.get("games_credits") or {}
+    declared = {}
+    if isinstance(section, dict):
+        declared.update({str(k).strip().lower(): v for k, v in (section.get("by_email") or {}).items()})
+        for tn, v in (section.get("by_team_name") or {}).items():
+            team, _, name = str(tn).partition("|")
+            declared["name:" + name.strip() + "|team:" + team.strip()] = v
+    if not declared:
+        notes.append("Games credits: none listed")
+        return errors, warnings, notes
+    if not credits:
+        warnings.append(
+            f"    games credits in {path.name} are for season {raw.get('season')}, "
+            f"current season is {season} - NOT applied (clear or update the file for the new season)"
+        )
+        return errors, warnings, notes
+
+    df = cur["raw_data"]
+    key_info = {}
+    for _, row in df[["player_key", "player_name", "Team"]].drop_duplicates().iterrows():
+        key_info[str(row["player_key"])] = (str(row["player_name"]), str(row["Team"]))
+        key_info["name:" + str(row["player_name"]).strip() + "|team:" + str(row["Team"]).strip()] = (
+            str(row["player_name"]), str(row["Team"]))
+
+    fresh = {}
+    for div, teams in (cur.get("team_statistics") or {}).items():
+        for t in teams:
+            for pl in t["players"]:
+                fresh[(t["name"], pl["name"])] = pl
+
+    pub = {}
+    if results_path and Path(results_path).exists():
+        res = json.load(open(results_path))
+        for div, teams in (res.get("team_statistics") or {}).items():
+            for t in teams:
+                for pl in t["players"]:
+                    pub[(t["name"], pl["name"])] = pl
+
+    for key, credit in sorted(credits.items()):
+        if key not in key_info:
+            errors.append(f"(i) games credit <{key}> +{credit} matches no player in the export")
+            continue
+        name, team = key_info[key]
+        f = fresh.get((team, name), {})
+        recorded = f.get("games_recorded")
+        got_credit = f.get("games_credit")
+        games = f.get("games")
+        warnings.append(
+            f"    games credit applied: {name} ({team}) <{key}> recorded {recorded} + {credit} = {games}"
+            f" ({f.get('eligibility')}, games to qualify {f.get('qualify')})"
+        )
+        if got_credit != credit or recorded is None or games != recorded + credit:
+            errors.append(
+                f"(i) {name} ({team}) games {games} != recorded {recorded} + credit {credit}"
+                f" (applied credit {got_credit})"
+            )
+        if pub:
+            pp = pub.get((team, name))
+            if pp is None:
+                errors.append(f"(i) credited player {name} ({team}) missing from published team_statistics")
+            elif pp.get("games") != games:
+                errors.append(
+                    f"(i) published results for {name} ({team}) show games {pp.get('games')}, expected {games}"
+                )
+    notes.append(f"Games credits (season {raw.get('season')}): {len(credits)} listed")
+    return errors, warnings, notes
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("input", help="by-leg export CSV or data directory")
@@ -489,6 +582,12 @@ def main():
     warnings.extend(q_warn)
     notes.extend(q_notes)
 
+    # (i) forfeit games credits
+    c_err, c_warn, c_notes = games_credit_checks(cur, args.results)
+    errors.extend(c_err)
+    warnings.extend(c_warn)
+    notes.extend(c_notes)
+
     print("=" * 72)
     for n in notes:
         print(n)
@@ -504,7 +603,7 @@ def main():
             print(e)
         print("=" * 72)
         return 1
-    print("✅ SANITY CHECK PASSED (a-h clean)")
+    print("✅ SANITY CHECK PASSED (a-i clean)")
     print("=" * 72)
     return 0
 

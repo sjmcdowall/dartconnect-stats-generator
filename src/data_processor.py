@@ -107,6 +107,63 @@ def load_qualification_overrides(path=None, season=None) -> Dict[str, str]:
     return out
 
 
+
+def load_games_credits(path=None, season=None) -> Dict[str, int]:
+    """Load forfeit games credits as {player_key: games_to_add}.
+
+    Read from the "games_credits" section of config/qualification_overrides.yaml.
+    Same key scheme and season scoping as load_qualification_overrides.
+    A credit adds to Games Played before qualification is decided, so
+    eligibility follows from the credited count. Legs, wins, losses and the
+    rating are not changed. Missing file or missing section -> {}.
+    """
+    import yaml
+
+    path = Path(path) if path else QUALIFICATION_OVERRIDES_PATH
+    if not path.exists():
+        return {}
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    section = data.get("games_credits") or {}
+    if not isinstance(section, dict):
+        raise ValueError(f"{path} games_credits must be a mapping")
+    out = {}
+    for email, v in (section.get("by_email") or {}).items():
+        out[str(email).strip().lower()] = v
+    for tn, v in (section.get("by_team_name") or {}).items():
+        team, _, name = str(tn).partition("|")
+        if not name:
+            raise ValueError(f"games credit key '{tn}' must be 'Team|Player Name'")
+        out["name:" + name.strip() + "|team:" + team.strip()] = v
+    bad = {}
+    for k, v in list(out.items()):
+        try:
+            n = int(v)
+        except (TypeError, ValueError):
+            bad[k] = v
+            continue
+        if n <= 0 or str(v).strip() != str(n):
+            bad[k] = v
+            continue
+        out[k] = n
+    if bad:
+        raise ValueError(f"games credits must be positive whole numbers: {bad}")
+    if out:
+        file_season = _season_number(data.get("season"))
+        if file_season is None:
+            raise ValueError(
+                f"{path} has games credits but no 'season:' key (season-scoped; add e.g. 'season: 76')"
+            )
+        cur = _season_number(season)
+        if cur is not None and cur != file_season:
+            logging.getLogger(__name__).warning(
+                f"Games credits in {path} are for season {file_season}, "
+                f"current season is {cur} - NOT applied"
+            )
+            return {}
+    return out
+
+
 ROSTER_FILENAME = "players_roster.csv"
 
 
@@ -1571,6 +1628,31 @@ class DataProcessor:
 
         return team_stats
 
+
+    def _games_credit_map(self) -> Dict[str, int]:
+        if getattr(self, "_games_credits", None) is None:
+            self._games_credits = load_games_credits(
+                season=self.config.get("season.number")
+            )
+        return self._games_credits
+
+    def _games_credit_for(self, player_df, player_name: str) -> int:
+        credits = self._games_credit_map()
+        if not credits or player_df is None or len(player_df) == 0:
+            return 0
+        keys = set()
+        if "player_key" in player_df.columns:
+            keys.update(str(k) for k in player_df["player_key"].dropna().unique())
+        if "Team" in player_df.columns:
+            for team in player_df["Team"].dropna().unique():
+                keys.add(
+                    "name:" + str(player_name).strip() + "|team:" + str(team).strip()
+                )
+        hit = sorted(k for k in keys if k in credits)
+        if not hit:
+            return 0
+        return int(credits[hit[0]])
+
     def _qualification_override_map(self) -> Dict[str, str]:
         if getattr(self, "_qualification_overrides", None) is None:
             self._qualification_overrides = load_qualification_overrides(
@@ -1634,7 +1716,9 @@ class DataProcessor:
 
         # Calculate basic stats
         legs_played = len(player_df)
-        games_played = self._estimate_games_played(player_df)
+        games_recorded = self._estimate_games_played(player_df)
+        games_credit = self._games_credit_for(player_df, player_name)
+        games_played = games_recorded + games_credit
         games_remaining = max(0, games_to_qualify_threshold - games_played)
         eligibility = (
             "QUALIFIED" if games_played >= games_to_qualify_threshold else "INELIGIBLE"
@@ -1657,9 +1741,10 @@ class DataProcessor:
         qps = self._calculate_total_qps(player_df, player_name, enhanced_data)
         qp_pct = f"{(qps / legs_played * 100):.2f}%" if legs_played > 0 else "0.00%"
 
-        # Calculate rating
-        if games_played > 0:
-            rating = ((total_wins * 2) / games_played) + (qps / legs_played)
+        # Calculate rating from games actually recorded in DartConnect, so a
+        # forfeit games credit changes qualification but not the rating.
+        if games_recorded > 0:
+            rating = ((total_wins * 2) / games_recorded) + (qps / legs_played)
             rating = f"{rating:.4f}"
         else:
             rating = "0.0000"
@@ -1671,6 +1756,8 @@ class DataProcessor:
             "games": games_played,
             "qualify": games_remaining,
             "eligibility": eligibility,
+            "games_recorded": games_recorded,
+            "games_credit": games_credit,
             "s01_w": game_stats.get("501 SIDO_S", {}).get("wins", 0),
             "s01_l": game_stats.get("501 SIDO_S", {}).get("losses", 0),
             "sc_w": game_stats.get("Cricket_S", {}).get("wins", 0),

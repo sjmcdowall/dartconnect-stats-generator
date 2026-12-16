@@ -33,3 +33,19 @@ by_email:
   camealin@gmail.com: QUALIFIED
 
 by_team_name: {}
+
+# Forfeit games credits: add games to Games Played before qualification is
+# decided. Eligibility then follows the normal rule (credited games >=
+# division games-to-qualify). Legs, wins/losses and rating are unchanged.
+# Same season scope and key scheme as the qualification overrides above.
+games_credits:
+  by_email:
+    # Magic City Sundays (Winston), Hoover Dam Chuckers forfeited the
+    # Dec 13, 2026 match (Week 19). That match is not in DartConnect.
+    # Captain Brian Lewis asked to allocate the 4 games to these four.
+    # Steve chose to credit the games and let qualification follow.
+    pahferrell@gmail.com: 4   # Trish Ferrell
+    gordon@pg1restaurants.com: 4   # Gordon Pannill
+    bp7je@virginia.edu: 4   # Blake Peffer
+    tatum@legnasoftware.com: 4   # Tatum Brown
+  by_team_name: {}

@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from src.config import Config
-from src.data_processor import DataProcessor, load_qualification_overrides
+from src.data_processor import DataProcessor, load_qualification_overrides, load_games_credits
 
 
 def _write(tmp_path, text):
@@ -52,3 +52,23 @@ def test_apply_override_forces_qualified():
 def test_repo_override_file_lists_the_two_season76_players():
     ov = load_qualification_overrides(season="76th")
     assert ov == {"deforss@gmail.com": "QUALIFIED", "camealin@gmail.com": "QUALIFIED"}
+
+
+def test_repo_games_credits_lists_the_four_magic_city_players():
+    credits = load_games_credits(season="76th")
+    assert credits == {
+        "pahferrell@gmail.com": 4,
+        "gordon@pg1restaurants.com": 4,
+        "bp7je@virginia.edu": 4,
+        "tatum@legnasoftware.com": 4,
+    }
+    assert load_games_credits(season="77th") == {}
+
+
+def test_games_credit_lookup_by_email():
+    dp = DataProcessor(Config())
+    dp._games_credits = {"pahferrell@gmail.com": 4}
+    pdf = pd.DataFrame({"player_key": ["pahferrell@gmail.com"], "Team": ["Magic City Sundays"], "player_name": ["Trish Ferrell"]})
+    assert dp._games_credit_for(pdf, "Trish Ferrell") == 4
+    other = pd.DataFrame({"player_key": ["other@example.com"], "Team": ["Magic City Sundays"], "player_name": ["Brian Lewis"]})
+    assert dp._games_credit_for(other, "Brian Lewis") == 0
